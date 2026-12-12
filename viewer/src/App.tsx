@@ -1,7 +1,8 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import {A2uiSurface, type ReactCatalogComponent} from '@a2ui/react';
+import {A2uiSurface, MarkdownComponentContext, type ReactCatalogComponent} from '@a2ui/react';
 import {MessageProcessor, type ProcessableMessage, type SurfaceModel} from '@a2ui/web_core';
 import {basicCatalog} from '@a2ui/web_core/catalogs/basic/v1';
+import {RichMarkdown} from './RichMarkdown';
 
 type LogEntry = {
   id: number;
@@ -131,7 +132,8 @@ export default function App() {
   );
 
   return (
-    <div className="host-shell">
+    <MarkdownComponentContext.Provider value={RichMarkdown}>
+      <div className="host-shell">
       <header className="host-bar">
         <div className="host-brand">
           <span className={`status-dot ${connected ? 'ok' : 'off'}`} />
@@ -194,6 +196,7 @@ export default function App() {
           </div>
         </section>
       )}
-    </div>
+      </div>
+    </MarkdownComponentContext.Provider>
   );
 }

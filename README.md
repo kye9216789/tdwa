@@ -7,6 +7,7 @@
 *Stop hand-coding task dashboards for AI workflows. Let SQLite own the state, MCP own the tools, and A2UI v1.0 own the interface.*
 
 <p>
+  <a href="https://github.com/kye9216789/tdwa/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kye9216789/tdwa/actions/workflows/ci.yml/badge.svg" /></a>
   <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-000000?style=flat-square&logo=rust" />
   <img alt="A2UI v1.0" src="https://img.shields.io/badge/A2UI-v1.0-2563EB?style=flat-square" />
   <img alt="MCP 2025-03-26" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7C3AED?style=flat-square" />
@@ -33,7 +34,7 @@ Most todo apps are built for humans clicking through bespoke web UIs—with an A
 - **Zero custom Todo UI.** The Rust backend emits declarative [A2UI v1.0](https://a2ui.org) Basic Catalog surfaces (`createSurface`, `updateComponents`, `updateDataModel`). The bundled web viewer contains **zero todo components**—it is a thin generic `<A2uiSurface />` host.
 - **Agent-first via MCP (stdio + Streamable HTTP).** Every tool returns both a concise text summary for LLMs and an `application/a2ui+json` embedded resource with `_meta.ui` / `_meta["org.a2ui/ui"]` bindings.
 - **Local-first SQLite with live cross-process sync.** Powered by bundled SQLite in `WAL` mode. When an external AI agent mutates `todo.db` over `stdio` MCP, the running HTTP server detects `PRAGMA data_version` changes and streams live `updateDataModel` diffs over SSE to any open A2UI viewer.
-- **Real issue-tracker primitives.** Scoped projects, monotonic per-project ticket numbers (`APP-1`, `APP-2`, never reused on delete), 5-stage workflow (`backlog` → `todo` → `in_progress` → `review` → `done`), `title`, `description` (subtitle), and full Markdown `content`.
+- **Real issue-tracker primitives.** Scoped projects, monotonic per-project ticket numbers (`APP-1`, `APP-2`, never reused on delete), 5-stage workflow (`backlog` → `todo` → `in_progress` → `review` → `done`), `title`, `description` (subtitle), and rich Markdown `content` with **GFM tables, KaTeX LaTeX math, Mermaid diagrams, and local/remote images** rendered via `@a2ui/react`'s official `MarkdownComponentContext`.
 
 ---
 
@@ -99,6 +100,7 @@ Open **[http://127.0.0.1:3100](http://127.0.0.1:3100)** to inspect and interact 
 | `GET /api/a2ui/events` | Live A2UI v1.0 SSE stream (`event: a2ui`) |
 | `GET /api/a2ui/surfaces` | Initial A2UI v1.0 surface bundle snapshot |
 | `POST /api/a2ui/action` | Inbound `renderer_to_agent` A2UI action handler |
+| `GET /api/uploads/<file>` | Local attached images served from `<db_dir>/uploads/` |
 | `GET /api/health` | Health check and active DB path |
 
 ---
@@ -173,6 +175,7 @@ Every tool returns a `text` summary plus an embedded `application/a2ui+json` res
 | `transition_ticket_status` | `ticket_number`, `status` | — | `a2ui://todo-board` |
 | `delete_ticket` | `ticket_number` | — | `a2ui://todo-board` |
 | `render_a2ui_board` | — | `project_key` | Full self-contained A2UI v1.0 stream |
+| `attach_local_image` | `source_path` | `ticket_number`, `alt` | Copies local image to `/api/uploads/` & appends to ticket |
 
 ### A2UI v1.0 Surfaces (`resources/read`)
 
@@ -264,9 +267,19 @@ tdwa [--db <PATH>] <COMMAND>
 ## Development & Testing
 
 ```bash
-# Run Rust unit tests (SQLite lifecycle + MCP/A2UI protocol flow)
-cargo test
+# Rust formatting, lint, and unit/HTTP integration tests
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+
+# Viewer Vitest suite (GFM, KaTeX, Mermaid, Images) & typecheck/build
+cd viewer && bun run test && bun run build && cd ..
+
+# Full cross-stack E2E verification (A2UI v1.0 MessageProcessor, MCP stdio/HTTP, WAL->SSE sync, uploads)
+node scripts/e2e-verify.mjs
 
 # Run viewer dev server with hot proxy to :3100
 cd viewer && bun run dev
 ```
+
+Every push and pull request runs all three jobs (`rust`, `viewer`, `e2e`) automatically via [GitHub Actions](./.github/workflows/ci.yml).

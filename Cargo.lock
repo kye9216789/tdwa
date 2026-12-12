@@ -830,12 +830,14 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "http-body-util",
  "rusqlite",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "tokio-stream",
+ "tower",
  "tower-http",
 ]
 

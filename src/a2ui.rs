@@ -8,7 +8,8 @@ use std::str::FromStr;
 
 pub const A2UI_VERSION: &str = "1.0";
 pub const A2UI_MIME_TYPE: &str = "application/a2ui+json";
-pub const BASIC_CATALOG_ID: &str = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
+pub const BASIC_CATALOG_ID: &str =
+    "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
 
 pub const SURFACE_BOARD: &str = "todo_board";
 pub const SURFACE_DETAIL: &str = "ticket_detail";
@@ -997,10 +998,7 @@ pub fn build_board_data_model(
     }
 
     let active_project_label = if active_key == "ALL" {
-        format!(
-            "Projects ({}) — showing all tickets",
-            projects.len()
-        )
+        format!("Projects ({}) — showing all tickets", projects.len())
     } else if let Some(proj) = projects.iter().find(|p| p.key == active_key) {
         format!(
             "Active project: {} ({}) — {}",
@@ -1290,7 +1288,10 @@ pub fn handle_action(
                     })
                     .map_err(|e| e.to_string())?;
                 let was_open = view.selected_ticket.is_some();
-                view.notice = format!("Created ticket {}: {}", created.ticket_number, created.title);
+                view.notice = format!(
+                    "Created ticket {}: {}",
+                    created.ticket_number, created.title
+                );
                 view.selected_ticket = Some(created.ticket_number.clone());
                 let projects = store.list_projects().map_err(|e| e.to_string())?;
                 msgs.push(update_data_model_msg(
@@ -1379,4 +1380,153 @@ pub fn handle_action(
     }
 
     msgs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn temp_store(tag: &str) -> TodoStore {
+        let path = std::env::temp_dir().join(format!(
+            "tdwa_a2ui_{tag}_{}.db",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        TodoStore::open(path).expect("open store")
+    }
+
+    fn is_uax31_ascii_id(id: &str) -> bool {
+        let mut chars = id.chars();
+        match chars.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+            _ => return false,
+        }
+        chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    #[test]
+    fn templates_conform_to_v1_conventions() {
+        for (surface, msgs) in [
+            (SURFACE_BOARD, board_template_messages()),
+            (SURFACE_DETAIL, detail_template_messages()),
+            (SURFACE_COMPOSER, composer_template_messages()),
+        ] {
+            assert_eq!(msgs.len(), 2);
+            assert_eq!(msgs[0]["version"], "1.0");
+            assert_eq!(msgs[0]["createSurface"]["surfaceId"], surface);
+            assert_eq!(msgs[0]["createSurface"]["catalogId"], BASIC_CATALOG_ID);
+
+            let comps = msgs[1]["updateComponents"]["components"]
+                .as_array()
+                .expect("components array");
+            assert!(comps.iter().any(|c| c["id"] == "root"));
+            for c in comps {
+                let id = c["id"].as_str().expect("component id");
+                assert!(
+                    is_uax31_ascii_id(id),
+                    "Component id '{id}' in '{surface}' must be a valid UAX #31 identifier"
+                );
+                if c["component"] == "Text"
+                    && let Some(variant) = c.get("variant").and_then(|v| v.as_str())
+                {
+                    assert!(
+                        variant == "body" || variant == "caption",
+                        "v1.0 Text.variant must be 'body' or 'caption', got '{variant}'"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn action_reducer_avoids_duplicate_create_surface_on_reopen() {
+        let store = temp_store("actions");
+        let mut view = ViewState {
+            active_project: "ALL".into(),
+            selected_ticket: None,
+            notice: String::new(),
+        };
+
+        // Create project + two tickets via actions
+        handle_action(
+            &store,
+            &mut view,
+            &A2uiActionPayload {
+                name: "create_project".into(),
+                surface_id: SURFACE_COMPOSER.into(),
+                source_component_id: None,
+                timestamp: None,
+                context: json!({ "key": "UI", "name": "UI Tests", "description": "" }),
+            },
+        );
+        let c1 = handle_action(
+            &store,
+            &mut view,
+            &A2uiActionPayload {
+                name: "create_ticket".into(),
+                surface_id: SURFACE_COMPOSER.into(),
+                source_component_id: None,
+                timestamp: None,
+                context: json!({
+                    "projectKey": "UI",
+                    "title": "First",
+                    "description": "Sub 1",
+                    "content": "# Hello",
+                    "status": ["todo"]
+                }),
+            },
+        );
+        // First ticket opens detail surface via createSurface
+        assert!(c1.iter().any(|m| m.get("createSurface").is_some()));
+
+        let c2 = handle_action(
+            &store,
+            &mut view,
+            &A2uiActionPayload {
+                name: "create_ticket".into(),
+                surface_id: SURFACE_COMPOSER.into(),
+                source_component_id: None,
+                timestamp: None,
+                context: json!({
+                    "projectKey": "UI",
+                    "title": "Second",
+                    "description": "Sub 2",
+                    "content": "# World",
+                    "status": ["backlog"]
+                }),
+            },
+        );
+        // Detail surface was already open -> must NOT emit duplicate createSurface
+        assert!(!c2.iter().any(|m| m.get("createSurface").is_some()));
+
+        // Opening another ticket while detail is open also avoids duplicate createSurface
+        let open_msgs = handle_action(
+            &store,
+            &mut view,
+            &A2uiActionPayload {
+                name: "open_ticket".into(),
+                surface_id: SURFACE_BOARD.into(),
+                source_component_id: None,
+                timestamp: None,
+                context: json!({ "ticketNumber": "UI-1" }),
+            },
+        );
+        assert!(!open_msgs.iter().any(|m| m.get("createSurface").is_some()));
+
+        // Closing emits deleteSurface
+        let close_msgs = handle_action(
+            &store,
+            &mut view,
+            &A2uiActionPayload {
+                name: "close_detail".into(),
+                surface_id: SURFACE_DETAIL.into(),
+                source_component_id: None,
+                timestamp: None,
+                context: json!({}),
+            },
+        );
+        assert!(close_msgs.iter().any(|m| m.get("deleteSurface").is_some()));
+
+        let _ = std::fs::remove_file(store.path());
+    }
 }

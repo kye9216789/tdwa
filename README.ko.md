@@ -7,6 +7,7 @@
 *AI 워크플로우를 위해 커스텀 Todo UI를 직접 만들지 마세요. 상태는 SQLite가, 도구는 MCP가, 화면은 A2UI v1.0이 맡습니다.*
 
 <p>
+  <a href="https://github.com/kye9216789/tdwa/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kye9216789/tdwa/actions/workflows/ci.yml/badge.svg" /></a>
   <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-000000?style=flat-square&logo=rust" />
   <img alt="A2UI v1.0" src="https://img.shields.io/badge/A2UI-v1.0-2563EB?style=flat-square" />
   <img alt="MCP 2025-03-26" src="https://img.shields.io/badge/MCP-stdio%20%2B%20HTTP-7C3AED?style=flat-square" />
@@ -33,7 +34,7 @@
 - **커스텀 Todo UI 제로.** Rust 서버가 선언형 [A2UI v1.0](https://a2ui.org) Basic Catalog 메시지(`createSurface`, `updateComponents`, `updateDataModel`)를 직접 생성합니다. 포함된 웹 뷰어는 Todo 전용 컴포넌트가 하나도 없는 순수 `<A2uiSurface />` 호스트입니다.
 - **에이전트 퍼스트 MCP (stdio + Streamable HTTP).** 모든 MCP 도구는 LLM용 텍스트 요약과 함께 `application/a2ui+json` 임베디드 리소스 및 `_meta.ui` / `_meta["org.a2ui/ui"]` 메타데이터를 반환합니다.
 - **로컬 SQLite + 프로세스 간 실시간 동기화.** 내장 SQLite(`WAL` 모드)로 동작합니다. 외부 AI 에이전트가 `stdio` MCP로 DB를 수정하면, 실행 중인 HTTP 서버가 `PRAGMA data_version` 변경을 감지해 열려 있는 A2UI 뷰어에 SSE로 즉시 반영합니다.
-- **실전 이슈 트래커 필수 구성.** 프로젝트 구분, 프로젝트별 단조 증가 티켓 번호(`APP-1`, `APP-2` — 삭제 시 재사용 안 함), 5단계 워크플로우(`backlog` → `todo` → `in_progress` → `review` → `done`), `title`, `description`(부제목), Markdown `content`를 제공합니다.
+- **실전 이슈 트래커 필수 구성.** 프로젝트 구분, 프로젝트별 단조 증가 티켓 번호(`APP-1`, `APP-2` — 삭제 시 재사용 안 함), 5단계 워크플로우(`backlog` → `todo` → `in_progress` → `review` → `done`), `title`, `description`(부제목)에 더해, `@a2ui/react` 공식 `MarkdownComponentContext`로 **GFM 표, KaTeX LaTeX 수식, Mermaid 다이어그램, 로컬/원격 이미지**를 렌더링하는 리치 Markdown `content`를 지원합니다.
 
 ---
 
@@ -99,6 +100,7 @@ cd viewer && bun install && bun run build && cd ..
 | `GET /api/a2ui/events` | 실시간 A2UI v1.0 SSE 스트림 (`event: a2ui`) |
 | `GET /api/a2ui/surfaces` | 초기 A2UI v1.0 Surface 스냅샷 |
 | `POST /api/a2ui/action` | 인바운드 `renderer_to_agent` 액션 처리 |
+| `GET /api/uploads/<file>` | `<db_dir>/uploads/`에 첨부된 로컬 이미지 서빙 |
 | `GET /api/health` | 헬스체크 및 사용 중인 DB 경로 |
 
 ---
@@ -173,6 +175,7 @@ TDWA는 동일한 SQLite DB에 대해 **Stdio**와 **Streamable HTTP** 전송 �
 | `transition_ticket_status` | `ticket_number`, `status` | — | `a2ui://todo-board` |
 | `delete_ticket` | `ticket_number` | — | `a2ui://todo-board` |
 | `render_a2ui_board` | — | `project_key` | 전체 A2UI v1.0 스트림 일괄 반환 |
+| `attach_local_image` | `source_path` | `ticket_number`, `alt` | 로컬 이미지를 `/api/uploads/`에 저장 후 티켓에 첨부 |
 
 ### A2UI v1.0 Surfaces (`resources/read`)
 
@@ -264,9 +267,19 @@ tdwa [--db <PATH>] <COMMAND>
 ## 개발 및 테스트
 
 ```bash
-# Rust 단위 테스트 실행 (SQLite 라이프사이클 + MCP/A2UI 플로우)
-cargo test
+# Rust 포맷, 린트, 단위 및 HTTP 통합 테스트
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+
+# 뷰어 Vitest 테스트 (GFM, KaTeX, Mermaid, 이미지) 및 타입체크/빌드
+cd viewer && bun run test && bun run build && cd ..
+
+# 풀스택 E2E 검증 (A2UI v1.0 스키마, MCP stdio/HTTP, WAL->SSE 동기화, 이미지 업로드)
+node scripts/e2e-verify.mjs
 
 # 뷰어 개발 서버 실행 (:3100 프록시 자동 연결)
 cd viewer && bun run dev
 ```
+
+모든 `push`와 `pull_request`에서 [GitHub Actions](./.github/workflows/ci.yml)가 `rust`, `viewer`, `e2e` 3단계 검증 파이프라인을 자동으로 실행합니다.

@@ -45,6 +45,69 @@ impl TodoStore {
         &self.path
     }
 
+    pub fn uploads_dir(&self) -> PathBuf {
+        let base = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        base.join("uploads")
+    }
+
+    pub fn store_local_image(&self, source_path: &Path) -> DbResult<String> {
+        if !source_path.is_file() {
+            return Err(DbError::NotFound(format!(
+                "Image file not found: {}",
+                source_path.display()
+            )));
+        }
+        let ext = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"
+        ) {
+            return Err(DbError::Validation(format!(
+                "Unsupported image extension '.{ext}'. Allowed: png, jpg, jpeg, gif, webp, svg"
+            )));
+        }
+
+        let uploads = self.uploads_dir();
+        std::fs::create_dir_all(&uploads)
+            .map_err(|e| DbError::Validation(format!("Failed to create uploads directory: {e}")))?;
+
+        let raw_stem = source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image");
+        let safe_stem: String = raw_stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(48)
+            .collect();
+        let stem = if safe_stem.is_empty() {
+            "image".to_string()
+        } else {
+            safe_stem
+        };
+        let ts = Utc::now().timestamp_millis();
+        let filename = format!("{ts}_{stem}.{ext}");
+        let dest = uploads.join(&filename);
+        std::fs::copy(source_path, &dest)
+            .map_err(|e| DbError::Validation(format!("Failed to copy image file: {e}")))?;
+
+        Ok(format!("/api/uploads/{filename}"))
+    }
+
     fn connect(&self) -> DbResult<Connection> {
         let conn = Connection::open(&self.path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -89,10 +152,8 @@ impl TodoStore {
         Ok(())
     }
 
-    pub fn data_version(&self) -> DbResult<i64> {
-        let conn = self.connect()?;
-        let version: i64 = conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
-        Ok(version)
+    pub fn open_watcher_connection(&self) -> DbResult<Connection> {
+        self.connect()
     }
 
     pub fn create_project(&self, key: &str, name: &str, description: &str) -> DbResult<Project> {
@@ -105,9 +166,11 @@ impl TodoStore {
         let conn = self.connect()?;
 
         let exists: Option<i64> = conn
-            .query_row("SELECT id FROM projects WHERE key = ?1", params![key], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT id FROM projects WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
             .optional()?;
         if exists.is_some() {
             return Err(DbError::Conflict(format!(
@@ -554,6 +617,99 @@ mod tests {
         assert_eq!(projects[0].total_tickets, 2);
         assert_eq!(projects[0].todo, 1);
         assert_eq!(projects[0].in_progress, 1);
+
+        let _ = std::fs::remove_file(store.path());
+    }
+
+    #[test]
+    fn validation_and_cascade_and_image_upload() {
+        let store = temp_store("validation");
+
+        // Invalid project keys & empty name
+        assert!(store.create_project("", "Name", "").is_err());
+        assert!(store.create_project("1BAD", "Name", "").is_err());
+        assert!(store.create_project("BAD-KEY", "Name", "").is_err());
+        assert!(store.create_project("OK", "   ", "").is_err());
+
+        store
+            .create_project("CORE", "Core Engine", "Math & Geometry")
+            .expect("create CORE");
+        // Duplicate project key -> Conflict
+        assert!(matches!(
+            store.create_project("core", "Dup", ""),
+            Err(DbError::Conflict(_))
+        ));
+
+        // Status string normalization
+        assert_eq!(
+            TicketStatus::from_str("in progress").unwrap(),
+            TicketStatus::InProgress
+        );
+        assert_eq!(
+            TicketStatus::from_str("in-progress").unwrap(),
+            TicketStatus::InProgress
+        );
+        assert!(TicketStatus::from_str("invalid_state").is_err());
+
+        // Filter by project and status
+        store
+            .create_ticket(CreateTicketInput {
+                project_key: "CORE".into(),
+                title: "A".into(),
+                description: "".into(),
+                content: "".into(),
+                status: Some(TicketStatus::Todo),
+            })
+            .unwrap();
+        store
+            .create_ticket(CreateTicketInput {
+                project_key: "CORE".into(),
+                title: "B".into(),
+                description: "".into(),
+                content: "".into(),
+                status: Some(TicketStatus::Done),
+            })
+            .unwrap();
+
+        let only_done = store
+            .list_tickets(&TicketFilter {
+                project_key: Some("CORE".into()),
+                status: Some(TicketStatus::Done),
+            })
+            .unwrap();
+        assert_eq!(only_done.len(), 1);
+        assert_eq!(only_done[0].ticket_number, "CORE-2");
+
+        // Image upload validation: reject unsupported extension & missing file
+        let bad_file = std::env::temp_dir().join("tdwa_bad_ext.txt");
+        std::fs::write(&bad_file, "hello").unwrap();
+        assert!(matches!(
+            store.store_local_image(&bad_file),
+            Err(DbError::Validation(_))
+        ));
+        let _ = std::fs::remove_file(&bad_file);
+        assert!(matches!(
+            store.store_local_image(Path::new("/tmp/tdwa_nonexistent_file_12345.png")),
+            Err(DbError::NotFound(_))
+        ));
+
+        // Valid image copy + filename sanitization
+        let good_file = std::env::temp_dir().join("tdwa plot (v1).png");
+        std::fs::write(&good_file, [0x89, 0x50, 0x4E, 0x47]).unwrap();
+        let url = store.store_local_image(&good_file).expect("store png");
+        assert!(url.starts_with("/api/uploads/"));
+        assert!(url.ends_with("_tdwa_plot__v1_.png"));
+        let _ = std::fs::remove_file(&good_file);
+        let _ = std::fs::remove_dir_all(store.uploads_dir());
+
+        // Cascade delete project removes its tickets
+        store.delete_project("CORE").expect("delete project");
+        assert!(
+            store
+                .list_tickets(&TicketFilter::default())
+                .unwrap()
+                .is_empty()
+        );
 
         let _ = std::fs::remove_file(store.path());
     }

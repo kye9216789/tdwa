@@ -53,32 +53,9 @@ impl AppState {
     }
 }
 
-pub async fn run_http_server(
-    store: TodoStore,
-    host: String,
-    port: u16,
-    viewer_dir: Option<PathBuf>,
-) -> std::io::Result<()> {
-    let state = AppState::new(store);
-
-    // Background watcher: detects external SQLite writes (e.g. from `tdwa mcp` stdio agents!)
-    // via SQLite PRAGMA data_version and pushes live A2UI `updateDataModel` events to connected viewers.
-    let watcher_state = state.clone();
-    tokio::spawn(async move {
-        let mut last_ver = watcher_state.store.data_version().unwrap_or(0);
-        let mut ticker = tokio::time::interval(Duration::from_millis(600));
-        loop {
-            ticker.tick().await;
-            if let Ok(ver) = watcher_state.store.data_version()
-                && ver != last_ver
-            {
-                last_ver = ver;
-                watcher_state
-                    .broadcast_refresh(Some("Synced external SQLite update from AI agent.".into()))
-                    .await;
-            }
-        }
-    });
+pub fn build_router(state: AppState, viewer_dir: Option<PathBuf>) -> Router {
+    let uploads_dir = state.store.uploads_dir();
+    let _ = std::fs::create_dir_all(&uploads_dir);
 
     let mut router = Router::new()
         .route("/api/health", get(health_handler))
@@ -86,6 +63,7 @@ pub async fn run_http_server(
         .route("/api/a2ui/action", post(action_handler))
         .route("/api/a2ui/events", get(sse_events_handler))
         .route("/mcp", post(mcp_http_handler))
+        .nest_service("/api/uploads", ServeDir::new(&uploads_dir))
         .layer(CorsLayer::permissive())
         .with_state(state);
 
@@ -97,6 +75,49 @@ pub async fn run_http_server(
         router = router.fallback_service(service);
         eprintln!("[tdwa] Serving A2UI viewer from {}", dir.display());
     }
+
+    router
+}
+
+pub async fn run_http_server(
+    store: TodoStore,
+    host: String,
+    port: u16,
+    viewer_dir: Option<PathBuf>,
+) -> std::io::Result<()> {
+    let state = AppState::new(store);
+
+    // Background watcher: keeps a persistent SQLite connection so PRAGMA data_version
+    // increments whenever any other connection (e.g. an external `tdwa mcp` stdio process)
+    // commits a write, pushing live A2UI `updateDataModel` events to connected viewers.
+    let watcher_state = state.clone();
+    tokio::spawn(async move {
+        let watch_conn = match watcher_state.store.open_watcher_connection() {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("[tdwa] SQLite watcher connection error: {err}");
+                return;
+            }
+        };
+        let mut last_ver: i64 = watch_conn
+            .pragma_query_value(None, "data_version", |r| r.get(0))
+            .unwrap_or(0);
+        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            ticker.tick().await;
+            if let Ok(ver) =
+                watch_conn.pragma_query_value::<i64, _>(None, "data_version", |r| r.get(0))
+                && ver != last_ver
+            {
+                last_ver = ver;
+                watcher_state
+                    .broadcast_refresh(Some("Synced external SQLite update from AI agent.".into()))
+                    .await;
+            }
+        }
+    });
+
+    let router = build_router(state, viewer_dir);
 
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -184,5 +205,168 @@ async fn mcp_http_handler(
     match outcome.response {
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use chrono::Utc;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    async fn json_body(resp: axum::response::Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_endpoints_health_mcp_action_and_uploads() {
+        let db_path = std::env::temp_dir().join(format!(
+            "tdwa_http_test_{}.db",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let store = TodoStore::open(&db_path).expect("open store");
+        let state = AppState::new(store.clone());
+        let app = build_router(state, None);
+
+        // 1. Health endpoint
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["a2uiVersion"], "1.0");
+
+        // 2. Initial A2UI surfaces
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/a2ui/surfaces")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["messages"].as_array().unwrap().len(), 6);
+
+        // 3. Streamable HTTP MCP: notification -> 202 Accepted
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+        // 4. Streamable HTTP MCP: create_project -> 200 OK
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "create_project",
+                                "arguments": { "key": "HTTP", "name": "HTTP Test" }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["result"]["isError"], false);
+
+        // 5. A2UI Action: create_ticket -> returns ticket_detail + todo_board updates
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/a2ui/action")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "version": "1.0",
+                            "action": {
+                                "name": "create_ticket",
+                                "surfaceId": "todo_composer",
+                                "context": {
+                                    "projectKey": "HTTP",
+                                    "title": "Action Ticket",
+                                    "description": "Created via HTTP action",
+                                    "content": "$E = mc^2$",
+                                    "status": ["in_progress"]
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert!(body["messages"].as_array().unwrap().len() >= 4);
+
+        // 6. Local image upload serving + 404 check
+        let tmp_img = std::env::temp_dir().join("tdwa_http_img.svg");
+        std::fs::write(&tmp_img, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+        let url = store.store_local_image(&tmp_img).unwrap();
+        let _ = std::fs::remove_file(&tmp_img);
+
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&url).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/uploads/does_not_exist.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_dir_all(store.uploads_dir());
     }
 }

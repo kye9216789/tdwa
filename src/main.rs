@@ -16,7 +16,12 @@ use std::path::PathBuf;
 )]
 struct Cli {
     /// Path to local SQLite database file
-    #[arg(long, env = "TODO_DB_PATH", default_value = "./data/todo.db", global = true)]
+    #[arg(
+        long,
+        env = "TODO_DB_PATH",
+        default_value = "./data/todo.db",
+        global = true
+    )]
     db: PathBuf,
 
     #[command(subcommand)]
@@ -51,7 +56,10 @@ async fn main() {
     let store = match TodoStore::open(&cli.db) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("[tdwa] Failed to open SQLite database '{}': {err}", cli.db.display());
+            eprintln!(
+                "[tdwa] Failed to open SQLite database '{}': {err}",
+                cli.db.display()
+            );
             std::process::exit(1);
         }
     };
@@ -82,8 +90,14 @@ async fn main() {
             }
         }
         Commands::Seed => match store.seed_demo_data() {
-            Ok(true) => println!("Seeded demo projects (APP, OPS) and sample tickets into {}", cli.db.display()),
-            Ok(false) => println!("Database {} already contains projects; skipped seeding.", cli.db.display()),
+            Ok(true) => println!(
+                "Seeded demo projects (APP, OPS) and sample tickets into {}",
+                cli.db.display()
+            ),
+            Ok(false) => println!(
+                "Database {} already contains projects; skipped seeding.",
+                cli.db.display()
+            ),
             Err(err) => {
                 eprintln!("Failed to seed database: {err}");
                 std::process::exit(1);

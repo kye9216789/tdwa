@@ -270,6 +270,21 @@ fn list_tools_result() -> Value {
                     "additionalProperties": false
                 },
                 "_meta": ui_meta(URI_BOARD)
+            },
+            {
+                "name": "attach_local_image",
+                "description": "Copy a local image file (png, jpg, jpeg, gif, webp, svg) into TDWA's uploads folder served at /api/uploads/..., returning its Markdown embed. If ticket_number is provided, appends the image directly to that ticket's Markdown content.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source_path": { "type": "string", "description": "Absolute or relative local path to the image file" },
+                        "ticket_number": { "type": "string", "description": "Optional ticket identifier (e.g. APP-1) to append the image Markdown to" },
+                        "alt": { "type": "string", "description": "Optional image alt text / caption" }
+                    },
+                    "required": ["source_path"],
+                    "additionalProperties": false
+                },
+                "_meta": ui_meta(URI_DETAIL)
             }
         ]
     })
@@ -318,10 +333,8 @@ fn call_tool(store: &TodoStore, name: &str, args: &Value) -> (Value, bool) {
                 .unwrap_or("");
             match store.create_project(key, proj_name, desc) {
                 Ok(p) => {
-                    let summary = format!(
-                        "Created project {} ({}) — {}",
-                        p.key, p.name, p.description
-                    );
+                    let summary =
+                        format!("Created project {} ({}) — {}", p.key, p.name, p.description);
                     let board_data = build_board_data_model(store, Some(&p.key), &summary)
                         .unwrap_or_else(|_| json!({}));
                     let projects = store.list_projects().unwrap_or_default();
@@ -343,8 +356,8 @@ fn call_tool(store: &TodoStore, name: &str, args: &Value) -> (Value, bool) {
             match store.delete_project(key) {
                 Ok(()) => {
                     let summary = format!("Deleted project {}", key.trim().to_ascii_uppercase());
-                    let board_data = build_board_data_model(store, None, &summary)
-                        .unwrap_or_else(|_| json!({}));
+                    let board_data =
+                        build_board_data_model(store, None, &summary).unwrap_or_else(|_| json!({}));
                     let a2ui = vec![update_data_model_msg(SURFACE_BOARD, "/", board_data)];
                     (tool_success(summary, URI_BOARD, a2ui), true)
                 }
@@ -376,12 +389,9 @@ fn call_tool(store: &TodoStore, name: &str, args: &Value) -> (Value, bool) {
                             t.description
                         ));
                     }
-                    let board_data = build_board_data_model(
-                        store,
-                        project_key.as_deref(),
-                        "Listed tickets",
-                    )
-                    .unwrap_or_else(|_| json!({}));
+                    let board_data =
+                        build_board_data_model(store, project_key.as_deref(), "Listed tickets")
+                            .unwrap_or_else(|_| json!({}));
                     let a2ui = vec![update_data_model_msg(SURFACE_BOARD, "/", board_data)];
                     (tool_success(lines.join("\n"), URI_BOARD, a2ui), false)
                 }
@@ -588,6 +598,70 @@ fn call_tool(store: &TodoStore, name: &str, args: &Value) -> (Value, bool) {
                     false,
                 ),
                 Err(e) => (tool_error(e), false),
+            }
+        }
+        "attach_local_image" => {
+            let source = args
+                .get("source_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let alt = args.get("alt").and_then(|v| v.as_str()).unwrap_or("image");
+            let ticket_number = args
+                .get("ticket_number")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+
+            let url = match store.store_local_image(std::path::Path::new(source)) {
+                Ok(u) => u,
+                Err(e) => return (tool_error(e), false),
+            };
+            let embed = format!("![{alt}]({url})");
+
+            if let Some(number) = ticket_number {
+                match store.get_ticket(number) {
+                    Ok(existing) => {
+                        let new_content = if existing.content.trim().is_empty() {
+                            embed.clone()
+                        } else {
+                            format!("{}\n\n{embed}", existing.content.trim_end())
+                        };
+                        match store.update_ticket(
+                            &existing.ticket_number,
+                            UpdateTicketInput {
+                                content: Some(new_content),
+                                ..Default::default()
+                            },
+                        ) {
+                            Ok(updated) => {
+                                let summary = format!(
+                                    "Attached image to [{}]: {embed}",
+                                    updated.ticket_number
+                                );
+                                let board_data = build_board_data_model(
+                                    store,
+                                    Some(&updated.project_key),
+                                    &summary,
+                                )
+                                .unwrap_or_else(|_| json!({}));
+                                let a2ui = vec![
+                                    update_data_model_msg(
+                                        SURFACE_DETAIL,
+                                        "/",
+                                        build_detail_data_model(&updated),
+                                    ),
+                                    update_data_model_msg(SURFACE_BOARD, "/", board_data),
+                                ];
+                                (tool_success(summary, URI_DETAIL, a2ui), true)
+                            }
+                            Err(e) => (tool_error(e), false),
+                        }
+                    }
+                    Err(e) => (tool_error(e), false),
+                }
+            } else {
+                let summary = format!("Stored image at {url}\nMarkdown: {embed}");
+                (tool_success(summary, URI_DETAIL, vec![]), false)
             }
         }
         unknown => (tool_error(format!("Unknown tool: {unknown}")), false),
@@ -798,6 +872,121 @@ mod tests {
                 .unwrap()
                 .contains("AI-1")
         );
+
+        let img_path = std::env::temp_dir().join(format!(
+            "tdwa_img_{}.svg",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::write(
+            &img_path,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>",
+        )
+        .unwrap();
+        let attach = handle_mcp_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "attach_local_image",
+                    "arguments": {
+                        "source_path": img_path.to_string_lossy(),
+                        "ticket_number": "AI-1",
+                        "alt": "Test SVG"
+                    }
+                }
+            }),
+        );
+        assert!(attach.mutated_db);
+        let updated = store.get_ticket("AI-1").unwrap();
+        assert!(updated.content.contains("![Test SVG](/api/uploads/"));
+        let _ = std::fs::remove_file(img_path);
+        let _ = std::fs::remove_dir_all(store.uploads_dir());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn mcp_protocol_edges_and_all_tools_metadata() {
+        let path = std::env::temp_dir().join(format!(
+            "tdwa_mcp_edges_{}.db",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let store = TodoStore::open(&path).expect("open");
+
+        // Notification returns None
+        let notif = handle_mcp_request(
+            &store,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        );
+        assert!(notif.response.is_none());
+
+        // Ping works
+        let ping = handle_mcp_request(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+        );
+        assert_eq!(ping.response.unwrap()["result"], json!({}));
+
+        // Unknown resource URI returns JSON-RPC error -32602
+        let bad_res = handle_mcp_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": { "uri": "a2ui://does-not-exist" }
+            }),
+        );
+        assert_eq!(bad_res.response.unwrap()["error"]["code"], -32602);
+
+        // Every tool in tools/list has A2UI _meta bindings
+        let tools_resp = handle_mcp_request(
+            &store,
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        );
+        let tools = tools_resp.response.unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(tools.len(), 11);
+        for tool in &tools {
+            assert_eq!(tool["_meta"]["ui"]["mimeType"], A2UI_MIME_TYPE);
+            assert_eq!(tool["_meta"]["org.a2ui/ui"]["mimeType"], A2UI_MIME_TYPE);
+        }
+
+        // render_a2ui_board returns complete surface stream
+        let render = handle_mcp_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "render_a2ui_board", "arguments": {} }
+            }),
+        );
+        let render_json = render.response.unwrap();
+        assert_eq!(render_json["result"]["isError"], false);
+        let msgs: Vec<Value> = serde_json::from_str(
+            render_json["result"]["content"][1]["resource"]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(msgs.len(), 6);
+
+        // Unknown tool returns isError: true
+        let bad_tool = handle_mcp_request(
+            &store,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "nope", "arguments": {} }
+            }),
+        );
+        assert_eq!(bad_tool.response.unwrap()["result"]["isError"], true);
 
         let _ = std::fs::remove_file(path);
     }
